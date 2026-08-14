@@ -26,8 +26,10 @@ COMMODITIES = {
     "Cement": "2523", "Cement articles": "6810",
 }
 
-@st.cache_data(ttl=86400)
+MODELS = ["models/gemini-3.5-flash", "models/gemini-2.5-flash", "models/gemini-3.6-flash"]
 
+
+@st.cache_data(ttl=86400)
 def get_trade_data(country, commodity, year):
     params = {
         "reporterCode": country,
@@ -37,21 +39,22 @@ def get_trade_data(country, commodity, year):
         "includeDesc": "True",
         "customsCode": "C00",
         "partner2Code": "0",
-       
     }
     r = requests.get(url, params=params)
     r.raise_for_status()
     df = pd.DataFrame(r.json()["data"])
     return df[KEEP]
 
+
 def split(df):
     partners = df[(df["partnerDesc"] != "World")
                   & (df["partnerDesc"] != df["reporterDesc"])
                   & (df["motDesc"] == "TOTAL MOT")]
     modes = df[(df["partnerDesc"] == "World") & (df["motDesc"] != "TOTAL MOT")]
-    world = df[(df["partnerDesc"]=="World") & (df["motDesc"]=="TOTAL MOT")]
+    world = df[(df["partnerDesc"] == "World") & (df["motDesc"] == "TOTAL MOT")]
     assert len(world) == 1, f"Expected 1 world row, got {len(world)}"
     return partners, modes, float(world["primaryValue"].iloc[0])
+
 
 def calc_partners(partners, total, n=10):
     top = partners.nlargest(n, "primaryValue")
@@ -65,6 +68,7 @@ def calc_partners(partners, total, n=10):
         "top10_combined_share": float(round(top["primaryValue"].sum() / total * 100, 1)),
     }
 
+
 def calc_hhi(partners, total):
     share = partners["primaryValue"] / partners["primaryValue"].sum()
     hhi = int(round((share ** 2).sum() * 10000))
@@ -75,11 +79,12 @@ def calc_hhi(partners, total):
             "hhi_basis_usd": int(round(partners["primaryValue"].sum())),
             "coverage_pct": float(round(partners["primaryValue"].sum() / total * 100, 1))}
 
+
 def calc_modes(modes, total):
     reported = modes["primaryValue"].sum()
     if reported == 0:
         return {"modal_split": [], "mode_hhi": 0, "mode_coverage_pct": 0.0}
-    split = [
+    modal_split = [
         {"mode": row["motDesc"],
          "value_usd": int(round(row["primaryValue"])),
          "share_pct": float(round(row["primaryValue"] / reported * 100, 1))}
@@ -87,10 +92,11 @@ def calc_modes(modes, total):
     ]
     shares = modes["primaryValue"] / reported
     return {
-        "modal_split": split,
+        "modal_split": modal_split,
         "mode_hhi": int(round((shares ** 2).sum() * 10_000)),
         "mode_coverage_pct": float(round(reported / total * 100, 1)),
     }
+
 
 def calc_partner_modes(df, top_partner_names):
     rows = df[(df["partnerDesc"].isin(top_partner_names)) & (df["motDesc"] != "TOTAL MOT")]
@@ -110,6 +116,7 @@ def calc_partner_modes(df, top_partner_names):
         })
     return {"partner_modal_split": out}
 
+
 def stats(country, commodity, year):
     df = get_trade_data(country, commodity, year)
     partners, modes, total = split(df)
@@ -124,6 +131,7 @@ def stats(country, commodity, year):
         **calc_partner_modes(df, names),
     }
 
+
 def build_prompt(s):
     return f"""You are a supply chain analyst writing a sourcing decision memo for an operations director.
 
@@ -134,7 +142,7 @@ Write a one-page memo with these sections:
 1. Headline — one sentence stating what this market looks like.
 2. Supplier concentration — interpret the HHI and the top partners.
 3. Route exposure — interpret the modal split and how the top suppliers ship. (Omit this section entirely if mode_coverage_pct is 0.)
-4. Recommendation — one concrete action, and one risk to watch. name one specific partner and one specific step
+4. Recommendation — one concrete action, and one risk to watch. Name one specific partner and one specific step.
 
 Rules:
 - Every number you cite must appear in the FACTS above.
@@ -149,6 +157,16 @@ Rules:
 - Do not report basis or coverage fields as narrative. Mention coverage only if it is below 95%.
 - If mode_coverage_pct is 0, omit section 3 and end the memo with exactly this sentence: "Transport-mode data is not reported by this country to UN Comtrade."
 - Surface anything listed in data_notes as a brief closing caveat."""
+
+
+def write_memo(prompt):
+    for m in MODELS:
+        try:
+            return client.models.generate_content(model=m, contents=prompt).text
+        except Exception:
+            continue
+    return None
+
 
 st.title("Ops-Insight")
 st.caption("Construction-material sourcing risk analysis across Asian markets")
@@ -177,8 +195,9 @@ if st.button("Generate memo", type="primary"):
         st.bar_chart(mode_df["share_pct"], horizontal=True)
 
     with st.spinner("Writing memo..."):
-        resp = client.models.generate_content(
-            model="models/gemini-3.5-flash",
-            contents=build_prompt(s)
-        )
-    st.markdown(resp.text.replace("$", "\\$"))
+        text = write_memo(build_prompt(s))
+
+    if text:
+        st.markdown(text.replace("$", "\\$"))
+    else:
+        st.warning("Memo generation is temporarily unavailable — the charts above reflect live data. Try again in a moment.")
